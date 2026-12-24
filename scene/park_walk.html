@@ -1,0 +1,321 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>루미의 공원 산책</title>
+<style>
+  *{box-sizing:border-box}
+  body{margin:0;background:#1d1d23;color:#e8e8ee;font:13px 'Malgun Gothic',system-ui,sans-serif;display:flex;flex-direction:column;height:100vh;overflow:hidden}
+  #stage{flex:1;min-height:0;display:flex;align-items:center;justify-content:center;container-type:size}
+  canvas{width:min(100cqw,177.78cqh);aspect-ratio:16/9;cursor:grab;touch-action:none;display:block}
+  canvas:active{cursor:grabbing}
+  #panel{padding:8px 12px;background:#2b2b33;display:flex;flex-wrap:wrap;gap:8px 18px;align-items:center}
+  label{display:flex;gap:6px;align-items:center}
+  input[type=range]{width:110px}
+  output{width:38px;color:#f2c84b}
+  button{background:#41414d;color:inherit;border:0;border-radius:5px;padding:5px 11px;cursor:pointer;font:inherit}
+  button:hover{background:#545464}
+  button.on{background:#e8792e}
+  small{color:#9a9aa8}
+</style>
+</head>
+<body>
+<div id="stage"><canvas id="c" width="1280" height="720"></canvas></div>
+<div id="panel">
+  <button id="play">⏸ 일시정지</button>
+  <button id="orbit" class="on">오르빗</button>
+  <span><button data-view="front">정면</button> <button data-view="side">측면</button> <button data-view="back">후면</button> <button data-view="top">부감</button> <button data-view="reset">초기화</button></span>
+  <span id="sliders"></span>
+  <button id="rec">● 한 바퀴 녹화 (.webm)</button>
+  <small>드래그: 회전 · 휠: 줌 · Shift+드래그: 시선 높이 · Space: 정지</small>
+</div>
+<script>
+'use strict';
+const cv = document.getElementById('c');
+const gl = cv.getContext('webgl', {antialias:true, stencil:true});
+
+/* ---------- 셰이더 ---------- */
+const VS = `
+attribute vec3 p, n;
+uniform mat4 vp, m;
+uniform mediump float shadow;
+varying vec3 vN; varying vec2 vXZ;
+void main(){
+  vec4 w = m * vec4(p,1.0);
+  if(shadow > 0.5){ w.xz -= w.y * vec2(0.45,0.3); w.y = 0.06; }
+  vN = normalize(mat3(m) * n);
+  gl_Position = vp * w;
+  vXZ = w.xz;
+}`;
+const FS = `
+precision mediump float;
+uniform vec3 color; uniform mediump float shadow; uniform float glow;
+varying vec3 vN; varying vec2 vXZ;
+void main(){
+  float fog = smoothstep(150.0, 290.0, length(vXZ));
+  if(shadow > 0.5){ gl_FragColor = vec4(0.05,0.12,0.08, 0.28*(1.0-fog)); return; }
+  float l = 0.62 + 0.45*max(dot(normalize(vN), normalize(vec3(0.45,1.0,0.3))), 0.0);
+  vec3 c = color * mix(l, 1.0, glow);
+  gl_FragColor = vec4(mix(c, vec3(0.74,0.87,0.95), fog), 1.0);
+}`;
+function shader(type, src){
+  const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+  if(!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+  return s;
+}
+const pg = gl.createProgram();
+gl.attachShader(pg, shader(gl.VERTEX_SHADER, VS));
+gl.attachShader(pg, shader(gl.FRAGMENT_SHADER, FS));
+gl.linkProgram(pg);
+if(!gl.getProgramParameter(pg, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(pg));
+gl.useProgram(pg);
+const U = {}; for(const k of ['vp','m','color','shadow','glow']) U[k] = gl.getUniformLocation(pg, k);
+
+/* ---------- 단위 큐브 ---------- */
+const verts = [];
+for(let a=0;a<3;a++) for(const s of [-1,1]){
+  const n=[0,0,0]; n[a]=s;
+  const q = [[-1,-1],[1,-1],[1,1],[-1,-1],[1,1],[-1,1]];
+  for(const [u,v] of q){ const p=[0,0,0]; p[a]=s*.5; p[(a+1)%3]=u*.5; p[(a+2)%3]=v*.5; verts.push(...p,...n); }
+}
+gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(verts), gl.STATIC_DRAW);
+[['p',0],['n',12]].forEach(([name,off])=>{
+  const l = gl.getAttribLocation(pg,name); gl.enableVertexAttribArray(l);
+  gl.vertexAttribPointer(l,3,gl.FLOAT,false,24,off);
+});
+
+/* ---------- 행렬 ---------- */
+const mul=(a,b)=>{const r=new Array(16);for(let c=0;c<4;c++)for(let i=0;i<4;i++)r[c*4+i]=a[i]*b[c*4]+a[4+i]*b[c*4+1]+a[8+i]*b[c*4+2]+a[12+i]*b[c*4+3];return r};
+const T=(x,y,z)=>[1,0,0,0,0,1,0,0,0,0,1,0,x,y,z,1];
+const S=(x,y,z)=>[x,0,0,0,0,y,0,0,0,0,z,0,0,0,0,1];
+const RX=a=>{const c=Math.cos(a),s=Math.sin(a);return[1,0,0,0,0,c,s,0,0,-s,c,0,0,0,0,1]};
+const persp=(fov,asp,n,f)=>{const t=1/Math.tan(fov/2);return[t/asp,0,0,0,0,t,0,0,0,0,(f+n)/(n-f),-1,0,0,2*f*n/(n-f),0]};
+function lookAt(e,c){
+  const norm=v=>{const l=Math.hypot(...v);return v.map(x=>x/l)};
+  const cross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];
+  const dot=(a,b)=>a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
+  const z=norm([e[0]-c[0],e[1]-c[1],e[2]-c[2]]), x=norm(cross([0,1,0],z)), y=cross(z,x);
+  return[x[0],y[0],z[0],0,x[1],y[1],z[1],0,x[2],y[2],z[2],0,-dot(x,e),-dot(y,e),-dot(z,e),1];
+}
+const rgb=h=>[1,3,5].map(i=>parseInt(h.slice(i,i+2),16)/255);
+let isShadow=false;
+function cube(color, m, glow=0){
+  gl.uniformMatrix4fv(U.m,false,m); gl.uniform3fv(U.color,color); gl.uniform1f(U.glow,glow);
+  gl.drawArrays(gl.TRIANGLES,0,36);
+}
+// 중심 (x,y,z), 크기 (w,h,d)
+const box=(c,x,y,z,w,h,d,base,glow)=>{const m=mul(T(x,y,z),S(w,h,d));cube(c,base?mul(base,m):m,glow)};
+
+/* ---------- 캐릭터 루미 ---------- */
+const C={}; for(const [k,v] of Object.entries({hair:'#2f6f6a',hairD:'#245752',skin:'#e8b48a',skinD:'#cf9a72',white:'#ffffff',eye:'#3b2a6b',mouth:'#8a4a3a',jacket:'#e8792e',jacketD:'#c2611f',shirt:'#f4ead5',pants:'#3d4a6b',boot:'#5a3d2b',bootD:'#452e20',gog:'#f2c84b',lens:'#8fd3e8'})) C[k]=rgb(v);
+
+function character(phase, amp, time){
+  const bob = Math.abs(Math.cos(phase))*0.9 - 0.6;
+  const root = T(0,bob,0);
+  // 다리
+  for(const side of [-1,1]){
+    const a = Math.sin(phase)*amp*side;
+    const m = mul(T(side*2,12,0), RX(a));
+    box(C.pants,0,-4.5,0,3.96,9,4,m);
+    box(C.boot,0,-10,0,4.02,2,4.3,m);
+    box(C.bootD,0,-11.5,.3,4.05,1,4.8,m);
+  }
+  // 몸통
+  box(C.jacket,0,18,0,8,12,4,root);
+  box(C.shirt,0,18.5,2.05,4,11,.1,root);
+  box(C.bootD,0,12.5,0,8.2,1,4.3,root);
+  box(C.gog,0,12.5,2.2,2,1,.1,root);
+  // 배낭
+  box(C.boot,0,18.5,-3,6,7,2,root);
+  box(C.bootD,0,21,-3.05,6.1,2,2.1,root);
+  box(C.gog,0,20,-4.15,1,2,.1,root);
+  for(const x of [-2.5,2.5]) box(C.bootD,x,21,2.12,1,6,.1,root);
+  // 팔
+  for(const side of [-1,1]){
+    const a = -Math.sin(phase)*amp*side*0.85;
+    const m = mul(root, mul(T(side*6,22,0), RX(a)));
+    box(C.jacket,0,-2.5,0,3.96,9,4,m);
+    box(C.shirt,0,-7.5,0,4.04,1,4.08,m);
+    box(C.skin,0,-9,0,3.9,2,3.9,m);
+  }
+  // 머리
+  const head = mul(root, T(0,0,0));
+  box(C.skin,0,28,0,8,8,8,head);
+  box(C.hair,0,31.1,0,8.3,2,8.3,head);
+  box(C.hair,0,28,-3.1,8.3,8,2.1,head);
+  for(const s of [-1,1]){ box(C.hair,s*4.05,28.5,-1,.2,5,6,head); box(C.hair,s*3.5,28.5,4.05,1,s<0?3:2,.15,head); }
+  box(C.gog,0,30.5,0,8.5,1,8.5,head);
+  for(const x of [-2,2]) box(C.lens,x,30.5,4.35,2,1.5,.3,head);
+  // 얼굴 (8x8 격자 좌표)
+  const face=(c,x,y,w,h,z=4.06)=>box(c,x+w/2-4,32-(y+h/2),z,w,h,.12,head);
+  face(C.hair,1,2,3,1);
+  const blink = time%3.4 > 3.25;
+  for(const x of [1,5]){
+    if(blink) face(C.eye,x,4.5,2,.4);
+    else { face(C.white,x,4,2,1); face(C.eye,x+(x===1?1:0),4,1,1,4.12); }
+  }
+  face(C.skinD,3.5,5,1,1); face(C.mouth,3,6.5,2,.5);
+}
+
+/* ---------- 공원 ---------- */
+const P={}; for(const [k,v] of Object.entries({grass:'#79b84a',grass2:'#6dab41',path:'#d9c59a',path2:'#cbb586',curb:'#a9a294',trunk:'#7a5332',leaf:'#3f8f3a',leaf2:'#57a843',blossom:'#f0a8c0',wood:'#a8703f',iron:'#3a3f46',lamp:'#ffe9a3',water:'#5cb3e0',stone:'#b9b9b2',red:'#e2554a',yellow:'#f6d443',pink:'#ee7fb0',white:'#ffffff',sun:'#fff2b0',hill:'#8cbf78'})) P[k]=rgb(v);
+
+const LOOP = 640;                       // 배경 반복 길이
+const wrap = z => ((z + LOOP/2) % LOOP + LOOP) % LOOP - LOOP/2;
+let seed = 7; const rnd = () => (seed = (seed*16807) % 2147483647) / 2147483647;
+const props = [];
+for(let i=0;i<20;i++) for(const s of [-1,1])
+  props.push({k:'tree', x:s*(44+rnd()*75), z:i*32+rnd()*16+(s>0?12:0), h:16+rnd()*14, col:rnd()<.18?'blossom':(rnd()<.5?'leaf':'leaf2')});
+for(let i=0;i<4;i++){ props.push({k:'bench',x:-23,z:i*160+30}); props.push({k:'bench',x:23,z:i*160+110}); }
+for(let i=0;i<8;i++) props.push({k:'lamp',x:i%2?19:-19,z:i*80+5});
+for(let i=0;i<260;i++) props.push({k:'flower', x:(rnd()<.5?-1:1)*(19+rnd()*55), z:rnd()*LOOP, col:['red','yellow','pink','white'][rnd()*4|0]});
+for(let i=0;i<300;i++) props.push({k:'tuft', x:(rnd()<.5?-1:1)*(18+rnd()*100), z:rnd()*LOOP});
+props.push({k:'pond',x:62,z:200},{k:'pond',x:-66,z:500});
+// 연못 자리에 겹치는 물체 제거
+const ponds = props.filter(p=>p.k==='pond');
+const park = props.filter(p=>p.k==='pond' || !ponds.some(q=>Math.abs(p.x-q.x)<28 && Math.abs(p.z-q.z)<30));
+
+function scenery(dist){
+  for(const p of park){
+    const z = wrap(p.z - dist);
+    if(Math.abs(z) > 300) continue;
+    const x = p.x;
+    if(p.k==='tree'){
+      box(P.trunk,x,p.h/2,z,4,p.h,4);
+      box(P[p.col],x,p.h+4,z,16,9,16);
+      box(P[p.col],x,p.h+11,z,10,6,10);
+    } else if(p.k==='bench'){
+      const s=Math.sign(x);
+      box(P.wood,x,5,z,6,1,18); box(P.wood,x+s*3,9,z,1,4,18);
+      for(const d of [-7,7]){ box(P.iron,x,2.3,z+d,5,4.6,1); box(P.iron,x+s*3,6,z+d,.8,7,1); }
+    } else if(p.k==='lamp'){
+      box(P.iron,x,1,z,3,2,3); box(P.iron,x,22,z,1.2,42,1.2);
+      box(P.lamp,x,44,z,4,4,4,null,1); box(P.iron,x,46.5,z,5,1,5);
+    } else if(p.k==='flower'){
+      box(P.leaf,x,1,z,.5,2,.5); box(P[p.col],x,2.4,z,1.8,1.2,1.8);
+    } else if(p.k==='tuft'){
+      box(P.grass2,x,.6,z,3,1.2,2);
+    } else {
+      box(P.stone,x,.35,z,42,.7,46); box(P.water,x,.5,z,37,.8,41);
+      box(P.leaf2,x-9,1,z+7,5,.3,5); box(P.pink,x-9,1.7,z+7,2,1.2,2); box(P.leaf2,x+8,1,z-10,6,.3,6);
+    }
+  }
+}
+function ground(dist){
+  box(P.grass,0,-2,0,700,4,700);
+  box(P.path,0,.02,0,30,.04,700);
+  for(const s of [-1,1]) box(P.curb,s*15.6,.4,0,1.2,.8,700);
+  // 길의 타일 (걷는 속도감)
+  for(let i=0;i<40;i++){
+    const z = wrap(i*16 - dist);
+    for(const s of [-1,1]) box(P.path2,s*(i%2?3.5:8.5),.06,z,7,.04,7);
+  }
+}
+function sky(time){
+  box(P.sun,220,210,130,30,30,30,null,1);
+  for(let i=0;i<14;i++){
+    const a=i*2.4, r=230+(i%3)*40, x=Math.cos(a)*r, z=wrap(Math.sin(a)*r - time*3);
+    box(P.white,x,110+(i%4)*18,z,46,8,22,null,.85); box(P.white,x+10,117+(i%4)*18,z+4,24,8,16,null,.85);
+  }
+}
+
+/* ---------- 카메라 & 조작 ---------- */
+const DEF = {yaw:30, pitch:14, dist:92, height:18, fov:40, orbitSpeed:24, walk:1};
+const cam = {...DEF};
+let orbiting = true, playing = true, time = 0, dist = 0, phase = 0;
+const SPEC = [['yaw','각도',-180,180,1],['pitch','고도',1,85,1],['dist','거리',40,220,1],['height','시선높이',0,40,1],['fov','화각',20,80,1],['orbitSpeed','오르빗 속도',-90,90,1],['walk','걷기 속도',0,2,.1]];
+const inputs = {};
+for(const [k,name,min,max,step] of SPEC){
+  const l=document.createElement('label'); l.style.display='inline-flex'; l.style.marginRight='12px';
+  l.innerHTML=`${name}<input type="range" min="${min}" max="${max}" step="${step}"><output></output>`;
+  const i=l.querySelector('input'); i.oninput=()=>{cam[k]=+i.value; if(k==='yaw') setOrbit(false)};
+  inputs[k]={i,o:l.querySelector('output')}; document.getElementById('sliders').append(l);
+}
+const clamp=(v,a,b)=>Math.min(b,Math.max(a,v));
+const norm180=a=>((a+180)%360+360)%360-180;
+function sync(){ for(const k in inputs){ inputs[k].i.value=cam[k]; inputs[k].o.textContent=Math.round(cam[k]*10)/10; } }
+const orbitBtn=document.getElementById('orbit'), playBtn=document.getElementById('play');
+function setOrbit(v){ orbiting=v; orbitBtn.classList.toggle('on',v); }
+function setPlay(v){ playing=v; playBtn.textContent=v?'⏸ 일시정지':'▶ 재생'; }
+orbitBtn.onclick=()=>setOrbit(!orbiting);
+playBtn.onclick=()=>setPlay(!playing);
+const VIEWS={front:{yaw:0,pitch:8},side:{yaw:90,pitch:8},back:{yaw:180,pitch:14},top:{yaw:30,pitch:60}};
+document.querySelectorAll('[data-view]').forEach(b=>b.onclick=()=>{
+  if(b.dataset.view==='reset'){ Object.assign(cam,DEF); setOrbit(true); }
+  else { Object.assign(cam,VIEWS[b.dataset.view]); setOrbit(false); }
+});
+let drag=null;
+cv.onpointerdown=e=>{drag=[e.clientX,e.clientY]; cv.setPointerCapture(e.pointerId)};
+cv.onpointerup=cv.onpointercancel=()=>drag=null;
+cv.onpointermove=e=>{
+  if(!drag) return;
+  const dx=e.clientX-drag[0], dy=e.clientY-drag[1]; drag=[e.clientX,e.clientY];
+  if(e.shiftKey) cam.height=clamp(cam.height+dy*.15,0,40);
+  else { cam.yaw=norm180(cam.yaw-dx*.35); cam.pitch=clamp(cam.pitch+dy*.25,1,85); }
+};
+cv.addEventListener('wheel',e=>{e.preventDefault(); cam.dist=clamp(cam.dist*Math.exp(e.deltaY*.001),40,220)},{passive:false});
+addEventListener('keydown',e=>{ if(e.code==='Space'){ e.preventDefault(); setPlay(!playing); } });
+
+/* ---------- 녹화 ---------- */
+const recBtn=document.getElementById('rec');
+let recorder=null, recLeft=0;
+recBtn.onclick=()=>{
+  if(recorder){ recorder.stop(); return; }
+  if(!window.MediaRecorder){ recBtn.textContent='이 브라우저는 녹화 미지원'; return; }
+  const chunks=[];
+  recorder=new MediaRecorder(cv.captureStream(30),{mimeType:'video/webm',videoBitsPerSecond:8e6});
+  recorder.ondataavailable=e=>chunks.push(e.data);
+  recorder.onstop=()=>{
+    const a=document.createElement('a');
+    a.href=URL.createObjectURL(new Blob(chunks,{type:'video/webm'}));
+    a.download='lumi_park_walk.webm'; a.click();
+    setTimeout(()=>URL.revokeObjectURL(a.href),5000);
+    recorder=null; recBtn.textContent='● 한 바퀴 녹화 (.webm)'; recBtn.classList.remove('on');
+  };
+  setPlay(true); setOrbit(true);
+  if(Math.abs(cam.orbitSpeed)<5) cam.orbitSpeed=DEF.orbitSpeed;
+  recLeft=360/Math.abs(cam.orbitSpeed);
+  recorder.start(); recBtn.classList.add('on'); recBtn.textContent='■ 녹화 중지';
+};
+
+/* ---------- 루프 ---------- */
+function render(){
+  const amp = 0.62*Math.min(1,cam.walk);
+  const yaw=cam.yaw*Math.PI/180, pit=cam.pitch*Math.PI/180;
+  const target=[0,cam.height,0];
+  const eye=[Math.sin(yaw)*Math.cos(pit)*cam.dist, Math.max(2,cam.height+Math.sin(pit)*cam.dist), Math.cos(yaw)*Math.cos(pit)*cam.dist];
+  gl.viewport(0,0,cv.width,cv.height);
+  gl.clearColor(.62,.82,.96,1);
+  gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT|gl.STENCIL_BUFFER_BIT);
+  gl.enable(gl.DEPTH_TEST);
+  gl.uniformMatrix4fv(U.vp,false,mul(persp(cam.fov*Math.PI/180,16/9,2,1200),lookAt(eye,target)));
+  gl.uniform1f(U.shadow,0);
+  sky(time); ground(dist); scenery(dist); character(phase,amp,time);
+  // 그림자: 스텐실로 겹침 방지
+  gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);
+  gl.enable(gl.STENCIL_TEST); gl.stencilFunc(gl.EQUAL,0,255); gl.stencilOp(gl.KEEP,gl.KEEP,gl.INCR);
+  gl.depthMask(false); gl.uniform1f(U.shadow,1);
+  scenery(dist); character(phase,amp,time);
+  gl.depthMask(true); gl.disable(gl.STENCIL_TEST); gl.disable(gl.BLEND);
+}
+let last=null;
+function frame(now){
+  const dt = last===null ? 0 : Math.min(.05,(now-last)/1000); last=now;
+  if(playing){
+    time+=dt;
+    const freq = cam.walk>0 ? 0.9*Math.max(1,cam.walk) + 0 : 0;   // 초당 걸음 주기
+    const amp = 0.62*Math.min(1,cam.walk);
+    phase += dt*freq*Math.PI*2;
+    dist = (dist + dt*freq*4*12*Math.sin(amp)) % LOOP;          // 발이 미끄러지지 않는 이동 속도
+    if(orbiting) cam.yaw=norm180(cam.yaw+cam.orbitSpeed*dt);
+    if(recorder){ recLeft-=dt; if(recLeft<=0 && recorder.state==='recording') recorder.stop(); }
+  }
+  render(); sync();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
