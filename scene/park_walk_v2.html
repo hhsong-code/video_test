@@ -1,0 +1,666 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>루미의 공원 산책 v2</title>
+<style>
+  *{box-sizing:border-box}
+  body{margin:0;background:#14191a;color:#e9ece6;font:13px/1.4 'Malgun Gothic',system-ui,sans-serif;display:flex;flex-direction:column;height:100vh;overflow:hidden}
+  #stage{flex:1;min-height:0;display:flex;align-items:center;justify-content:center;container-type:size;position:relative}
+  canvas{width:min(100cqw,177.78cqh);aspect-ratio:16/9;cursor:grab;touch-action:none;display:block}
+  canvas:active{cursor:grabbing}
+  #err{position:absolute;padding:20px;max-width:600px;white-space:pre-wrap}
+  #panel{padding:10px 14px;background:#1f2726;display:flex;flex-direction:column;gap:9px}
+  body.clean #panel{display:none}
+  .row{display:flex;flex-wrap:wrap;gap:6px 14px;align-items:center}
+  .grp{display:flex;gap:4px;flex-wrap:wrap}
+  button,select{background:#33403e;color:inherit;border:0;border-radius:6px;padding:6px 11px;cursor:pointer;font:inherit;white-space:nowrap}
+  button:hover{background:#435350}
+  button.on{background:#e8792e;color:#1b1006}
+  button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid #f2c84b;outline-offset:2px}
+  label{display:inline-flex;gap:7px;align-items:center;white-space:nowrap}
+  input[type=range]{width:96px;accent-color:#e8792e}
+  output{min-width:34px;color:#f2c84b;font-variant-numeric:tabular-nums}
+  small{color:#93a09c}
+</style>
+</head>
+<body>
+<div id="stage"><canvas id="c" width="1920" height="1080"></canvas><div id="err"></div></div>
+<div id="panel">
+  <div class="row">
+    <div class="grp"><button id="play">일시정지</button><button id="orbit" class="on">오르빗</button></div>
+    <div class="grp" id="views"></div>
+    <div class="grp" id="times"></div>
+    <select id="res" aria-label="해상도"><option value="1080">1080p</option><option value="720">720p</option></select>
+    <div class="grp"><button id="recLoop">한 바퀴 녹화</button><button id="recFree">자유 녹화</button></div>
+  </div>
+  <div class="row" id="sliders"></div>
+  <small>드래그: 회전 · 휠/두 손가락: 줌 · Shift+드래그: 시선 높이 · Space: 정지 · O: 오르빗 · H: 조작판 숨기기</small>
+</div>
+<script>
+'use strict';
+addEventListener('error', e => { document.getElementById('err').textContent = '오류: ' + e.message; });
+const $ = id => document.getElementById(id);
+const cv = $('c');
+const gl = cv.getContext('webgl2', {antialias:true, powerPreference:'high-performance'});
+if(!gl) throw new Error('이 브라우저는 WebGL2를 지원하지 않습니다.');
+
+/* ================= 수학 ================= */
+const {sin,cos,PI,hypot,abs,min,max,floor} = Math, TAU = PI*2;
+const clamp=(v,a,b)=>min(b,max(a,v)), lerp=(a,b,t)=>a+(b-a)*t;
+const sstep=(a,b,x)=>{const t=clamp((x-a)/(b-a),0,1);return t*t*(3-2*t)};
+const mul=(a,b)=>{const r=new Array(16);for(let c=0;c<4;c++)for(let i=0;i<4;i++)r[c*4+i]=a[i]*b[c*4]+a[4+i]*b[c*4+1]+a[8+i]*b[c*4+2]+a[12+i]*b[c*4+3];return r};
+const chain=(...m)=>m.reduce(mul);
+const T=(x,y,z)=>[1,0,0,0,0,1,0,0,0,0,1,0,x,y,z,1];
+const S=(x,y,z)=>[x,0,0,0,0,y,0,0,0,0,z,0,0,0,0,1];
+const RX=a=>{const c=cos(a),s=sin(a);return[1,0,0,0,0,c,s,0,0,-s,c,0,0,0,0,1]};
+const RY=a=>{const c=cos(a),s=sin(a);return[c,0,-s,0,0,1,0,0,s,0,c,0,0,0,0,1]};
+const RZ=a=>{const c=cos(a),s=sin(a);return[c,s,0,0,-s,c,0,0,0,0,1,0,0,0,0,1]};
+const ID=T(0,0,0);
+const norm=v=>{const l=hypot(...v)||1;return v.map(x=>x/l)};
+const cross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];
+const dot=(a,b)=>a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
+const persp=(f,asp,n,r)=>{const t=1/Math.tan(f/2);return[t/asp,0,0,0,0,t,0,0,0,0,(r+n)/(n-r),-1,0,0,2*r*n/(n-r),0]};
+const ortho=(h,n,f)=>[1/h,0,0,0,0,1/h,0,0,0,0,-2/(f-n),0,0,0,-(f+n)/(f-n),1];
+function lookAt(e,c){
+  const z=norm([e[0]-c[0],e[1]-c[1],e[2]-c[2]]),x=norm(cross([0,1,0],z)),y=cross(z,x);
+  const m=[x[0],y[0],z[0],0,x[1],y[1],z[1],0,x[2],y[2],z[2],0,-dot(x,e),-dot(y,e),-dot(z,e),1];
+  m.basis=[x,y,z]; return m;
+}
+let seed=20261; const rnd=()=>(seed=(seed*48271)%2147483647)/2147483647;
+const rr=(a,b)=>a+(b-a)*rnd();
+const hex=h=>[1,3,5].map(i=>Math.pow(parseInt(h.slice(i,i+2),16)/255,2.2));
+
+/* ================= 셰이더 ================= */
+const VS=`#version 300 es
+precision highp float;
+layout(location=0) in vec3 aP; layout(location=1) in vec3 aN; layout(location=2) in vec3 aC; layout(location=3) in float aW;
+layout(location=4) in vec4 iP; layout(location=5) in vec4 iR;
+uniform mat4 uVP,uM; uniform float uT;
+out vec3 vP,vN,vC; out float vW,vH;
+void main(){
+  float c=cos(iR.x), s=sin(iR.x);
+  mat3 R=mat3(c,0.,-s, 0.,1.,0., s,0.,c);
+  vec4 w=uM*vec4(R*aP*iP.w+iP.xyz,1.);
+  if(aW>0.){
+    float g=sin(uT*1.5+w.x*.35+w.z*.28)+.45*sin(uT*3.7+w.x*1.3+w.z*.9);
+    w.x+=g*aW; w.z+=g*aW*.55;
+  }
+  vP=w.xyz; vN=mat3(uM)*(R*aN); vC=aC*iR.yzw; vW=aW; vH=aP.y;
+  gl_Position=uVP*w;
+}`;
+const COMMON=`#version 300 es
+precision highp float; precision highp sampler2DShadow;
+uniform vec3 uSun,uSunC,uAmb,uTop,uHor; uniform float uT; uniform vec2 uRes;
+float hash(vec2 p){vec3 q=fract(vec3(p.xyx)*.1031);q+=dot(q,q.yzx+33.33);return fract((q.x+q.y)*q.z);}
+vec2 hash2(vec2 p){return vec2(hash(p),hash(p+71.7));}
+float ign(vec2 p){return fract(52.9829189*fract(dot(p,vec2(.06711056,.00583715))));}
+float vn(vec2 p){vec2 i=floor(p),f=fract(p);f=f*f*(3.-2.*f);return mix(mix(hash(i),hash(i+vec2(1,0)),f.x),mix(hash(i+vec2(0,1)),hash(i+vec2(1,1)),f.x),f.y);}
+float fbm(vec2 p){float a=.5,r=0.;for(int i=0;i<5;i++){r+=a*vn(p);p=mat2(1.6,1.2,-1.2,1.6)*p;a*=.5;}return r;}
+vec3 skyBase(vec3 d){
+  float h=max(d.y,0.);
+  vec3 c=mix(uHor,uTop,1.-exp(-h*3.2));
+  float s=max(dot(d,uSun),0.);
+  return c+uSunC*(.05*pow(s,6.)+.10*pow(s,60.));
+}
+vec3 aces(vec3 x){return clamp((x*(2.51*x+.03))/(x*(2.43*x+.59)+.14),0.,1.);}
+vec3 finish(vec3 c){
+  c=pow(aces(c*.72),vec3(1./2.2));
+  c=max(mix(vec3(dot(c,vec3(.3,.59,.11))),c,1.10),0.);
+  vec2 q=gl_FragCoord.xy/uRes-.5;
+  return c*(1.-dot(q,q)*.42);
+}`;
+const FS=COMMON+`
+in vec3 vP,vN,vC; in float vW,vH; out vec4 o;
+uniform vec3 uEye,uTgt; uniform mat4 uSM; uniform sampler2DShadow uShadow; uniform sampler2D uMap;
+uniform int uMode; uniform float uClip,uFade,uRim,uGlow;
+float shadow(vec3 p,vec3 n){
+  vec4 q=uSM*vec4(p+n*.045,1.); vec3 s=q.xyz*.5+.5;
+  float edge=smoothstep(.5,.42,max(abs(s.x-.5),abs(s.y-.5)));
+  if(edge<=0.) return 1.;
+  float a=ign(gl_FragCoord.xy)*6.283, r=0.; mat2 m=mat2(cos(a),sin(a),-sin(a),cos(a));
+  vec2 k[6]=vec2[6](vec2(-.33,.2),vec2(.75,.1),vec2(-.1,-.8),vec2(.3,.75),vec2(-.85,-.3),vec2(.35,-.3));
+  for(int i=0;i<6;i++) r+=texture(uShadow,vec3(s.xy+m*k[i]*.0011,s.z-.0005));
+  return mix(1.,r/6.,edge);
+}
+vec3 grass(vec2 p){
+  float a=fbm(p*.16),b=vn(p*1.7);
+  vec3 c=mix(vec3(.085,.215,.035),vec3(.235,.37,.07),smoothstep(.25,.72,a));
+  return c*(.88+.24*b);
+}
+void main(){
+  if(vP.y<uClip) discard;
+  vec3 V=uEye-vP; float dist=length(V); V/=dist;
+  if(uFade>.5){                       // 카메라와 루미 사이를 가리는 물체는 점점이 투명하게
+    vec3 L=uTgt-uEye; float ln=length(L); L/=ln;
+    float t=dot(vP-uEye,L), d=length(vP-uEye-L*t);
+    float hide=smoothstep(1.25,.7,d)*smoothstep(ln-.7,ln-1.3,t);
+    hide=max(hide,smoothstep(max(2.1,ln*.62),max(1.5,ln*.50),dist));
+    if(hide>.02 && ign(gl_FragCoord.xy)<hide) discard;
+  }
+  vec3 N=normalize(vN), C=vC; float leaf=0.,ao=1.;
+  if(uMode==1){
+    vec2 m=texture(uMap,vP.xz/170.+.5).rg; float pd=m.r,wd=m.g;
+    C=grass(vP.xz);
+    float edge=pd+.10*(vn(vP.xz*3.)-.5);
+    if(pd<1.75){
+      vec2 g=vP.xz*2.1,i=floor(g),f=fract(g); float d1=9.,d2=9.; vec2 id;
+      for(int y=-1;y<=1;y++)for(int x=-1;x<=1;x++){vec2 b=vec2(x,y),q=b+.15+.7*hash2(i+b)-f;float d=dot(q,q);if(d<d1){d2=d1;d1=d;id=i+b;}else d2=min(d2,d);}
+      float gap=smoothstep(.02,.12,sqrt(d2)-sqrt(d1)); float det=smoothstep(30.,8.,dist); gap=mix(.85,gap,det);
+      float r=hash(id+9.);
+      vec3 st=mix(vec3(.46,.36,.25),vec3(.68,.57,.42),r)*(.92+.16*vn(vP.xz*14.));
+      vec3 pth=mix(vec3(.25,.21,.13),st,gap);
+      float a=atan(vP.x,vP.z)*46.; float seam=smoothstep(.0,.06,abs(fract(a)-.5)*2.-.02);
+      vec3 curb=vec3(.60,.57,.50)*(.86+.2*hash(vec2(floor(a+.5),3.)))*mix(1.,mix(.6,1.,seam),det);
+      C=mix(pth,curb,smoothstep(1.24,1.27,pd));
+      C=mix(C,grass(vP.xz)*mix(.8,1.,smoothstep(1.48,1.75,pd)),smoothstep(1.42,1.50,edge));
+      ao*=mix(1.,.8,smoothstep(.07,.0,abs(pd-1.25)));
+    }
+    float sand=smoothstep(1.0,.35,wd+.5*(vn(vP.xz*1.4)-.5));
+    C=mix(C,vec3(.52,.42,.27)*(.9+.2*vn(vP.xz*9.)),sand);
+    C=mix(C,vec3(.07,.12,.09),smoothstep(-.2,-2.2,wd));
+  } else if(uMode==2){ C=grass(vP.xz)*mix(.72,1.65,smoothstep(0.,.24,vH))*vC; leaf=.6; }
+  else if(vW>0.) leaf=.55;
+  float nl=dot(N,uSun), sh=shadow(vP,N);
+  float df=mix(max(nl,0.),max(nl*.6+.4,0.)*.9,leaf);
+  float cloud=mix(.72,1.,smoothstep(.36,.56,fbm(vP.xz*.035+uT*.012)));
+  vec3 bounce=vec3(.20,.22,.10)*uSunC*.22;
+  vec3 amb=mix(bounce,uAmb,N.y*.5+.5)*ao;
+  vec3 c=C*(amb+uSunC*df*sh*cloud*.62);
+  c+=C*uSunC*leaf*.32*pow(max(dot(-V,uSun),0.),3.)*sh;
+  float fr=pow(1.-max(dot(N,V),0.),3.);
+  c+=uRim*fr*(uAmb*.35+uSunC*.10*sh)*(.35+C);
+  if(uRim>0.) c+=uSunC*sh*.05*pow(max(dot(N,normalize(V+uSun)),0.),40.);
+  if(vW<0.) c=mix(c,vec3(1.,.62,.25)*(-vW)*4.,uGlow);
+  float fog=1.-exp(-pow(dist*.0118,2.4));
+  c=mix(c,skyBase(normalize(vec3(-V.x,.04,-V.z))),fog);
+  o=vec4(finish(c),1.);
+}`;
+const QVS=`#version 300 es
+void main(){vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);gl_Position=vec4(p*2.-1.,1.,1.);}`;
+const SKYFS=COMMON+`
+uniform vec3 uX,uY,uZ; uniform float uFlip; out vec4 o;
+void main(){
+  vec2 q=gl_FragCoord.xy/uRes*2.-1.; vec3 d=normalize(uX*q.x+uY*q.y-uZ); if(uFlip>.5) d.y=-d.y;
+  vec3 c=skyBase(d);
+  c+=uSunC*3.*smoothstep(.9993,.9997,dot(d,uSun));
+  if(d.y>.01){
+    vec2 p=d.xz/(d.y+.12)*1.15+uT*.008; float n=fbm(p),m=smoothstep(.50,.74,n);
+    float lit=clamp((n-fbm(p+uSun.xz*.16))*3.+.62,0.,1.);
+    vec3 cl=mix(uTop*.35+uHor*.55,uHor*.45+uSunC*.30,lit);
+    c=mix(c,cl,m*smoothstep(.02,.2,d.y)*.92);
+  }
+  o=vec4(finish(c),1.);
+}`;
+const WFS=COMMON+`
+in vec3 vP,vN,vC; in float vW,vH; out vec4 o; uniform vec3 uEye; uniform sampler2D uRefl,uMap;
+void main(){
+  vec3 V=uEye-vP; float dist=length(V); V/=dist;
+  vec2 p=vP.xz; float e=.06,t=uT*.35;
+  #define W(q) (vn((q)*1.6+vec2(t,t*.7))+.5*vn((q)*3.7-vec2(t*1.3,t)))
+  float h=W(p); vec2 g=vec2(W(p+vec2(e,0.))-h,W(p+vec2(0.,e))-h)/e/(1.+dist*.07);
+  vec3 N=normalize(vec3(-g.x*.055,1.,-g.y*.055));
+  vec2 uv=gl_FragCoord.xy/uRes+N.xz*vec2(.35,.55);
+  vec3 r=texture(uRefl,clamp(uv,.002,.998)).rgb;
+  float f=.10+.80*pow(1.-max(dot(N,V),0.),3.2);
+  float wd=texture(uMap,vP.xz/170.+.5).g;
+  vec3 deep=mix(vec3(.30,.55,.50),vec3(.08,.30,.36),smoothstep(-.3,-3.2,wd))*(.45+.55*clamp(uAmb.g*1.6,0.,1.));
+  vec3 c=mix(deep,r,f);
+  float sp=pow(max(dot(reflect(-V,normalize(vec3(-g.x*.16,1.,-g.y*.16))),uSun),0.),240.);
+  c+=normalize(uSunC)*sp*.9;
+  float ring=smoothstep(.10,.0,abs(wd+.28+.12*sin(uT*.8+vn(p*2.)*6.)));
+  c=mix(c,vec3(.93,.97,.95)*(.6+.4*uAmb.g),ring*.35);
+  o=vec4(c,1.);
+}`;
+function program(vs,fs){
+  const p=gl.createProgram();
+  for(const [t,s] of [[gl.VERTEX_SHADER,vs],[gl.FRAGMENT_SHADER,fs]]){
+    const h=gl.createShader(t); gl.shaderSource(h,s); gl.compileShader(h);
+    if(!gl.getShaderParameter(h,gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(h));
+    gl.attachShader(p,h);
+  }
+  gl.linkProgram(p);
+  if(!gl.getProgramParameter(p,gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  const loc={}, n=gl.getProgramParameter(p,gl.ACTIVE_UNIFORMS);
+  for(let i=0;i<n;i++){const a=gl.getActiveUniform(p,i); loc[a.name]=[gl.getUniformLocation(p,a.name),a.type];}
+  return {p, use(){gl.useProgram(p);return this}, set(o){
+    for(const k in o){ const l=loc[k]; if(!l) continue; const v=o[k];
+      if(l[1]===gl.FLOAT) gl.uniform1f(l[0],v); else if(l[1]===gl.FLOAT_VEC2) gl.uniform2fv(l[0],v);
+      else if(l[1]===gl.FLOAT_VEC3) gl.uniform3fv(l[0],v); else if(l[1]===gl.FLOAT_MAT4) gl.uniformMatrix4fv(l[0],false,v);
+      else gl.uniform1i(l[0],v); }
+    return this; }};
+}
+const pMain=program(VS,FS), pSky=program(QVS,SKYFS), pWater=program(VS,WFS);
+const pDepth=program(VS,`#version 300 es
+precision highp float; void main(){}`);
+
+/* ================= 도형 ================= */
+// 도형 = [px,py,pz,nx,ny,nz, ...] 삼각형 목록
+function rbox(w,h,d,r=.02,seg=3){
+  const H=[w/2,h/2,d/2]; r=min(r,...H)*.999; const out=[];
+  const line=a=>{const l=[];for(let i=0;i<=seg;i++)l.push(-H[a]+r*(1-Math.tan(PI/4*(1-i/seg))));return [...l,...l.map(v=>-v).reverse()]};
+  for(let a=0;a<3;a++)for(const s of[-1,1]){
+    const b=(a+1)%3,c=(a+2)%3,B=line(b),D=line(c);
+    const pt=(i,j)=>{const p=[0,0,0];p[a]=s*H[a];p[b]=B[i];p[c]=D[j];
+      const q=p.map((v,k)=>clamp(v,-(H[k]-r),H[k]-r)),n=norm(p.map((v,k)=>v-q[k]));return[...q.map((v,k)=>v+n[k]*r),...n]};
+    for(let i=0;i<B.length-1;i++)for(let j=0;j<D.length-1;j++){
+      const A=pt(i,j),E=pt(i+1,j),F=pt(i+1,j+1),G=pt(i,j+1); out.push(...A,...E,...F,...A,...F,...G);}
+  }
+  return out;
+}
+function cyl(r0,r1,h,n=12,caps=true){
+  const out=[],sl=(r0-r1)/h;
+  for(let i=0;i<n;i++){
+    const a=i/n*TAU,b=(i+1)/n*TAU,ca=cos(a),sa=sin(a),cb=cos(b),sb=sin(b),na=norm([ca,sl,sa]),nb=norm([cb,sl,sb]);
+    const A=[ca*r0,0,sa*r0,...na],B=[cb*r0,0,sb*r0,...nb],C=[cb*r1,h,sb*r1,...nb],D=[ca*r1,h,sa*r1,...na];
+    out.push(...A,...B,...C,...A,...C,...D);
+    if(caps) out.push(0,h,0,0,1,0,ca*r1,h,sa*r1,0,1,0,cb*r1,h,sb*r1,0,1,0, 0,0,0,0,-1,0,ca*r0,0,sa*r0,0,-1,0,cb*r0,0,sb*r0,0,-1,0);
+  }
+  return out;
+}
+function ball(sub=2,bump=0,facet=0){
+  const t=(1+Math.sqrt(5))/2;
+  const v=[[-1,t,0],[1,t,0],[-1,-t,0],[1,-t,0],[0,-1,t],[0,1,t],[0,-1,-t],[0,1,-t],[t,0,-1],[t,0,1],[-t,0,-1],[-t,0,1]].map(norm);
+  let f=[[0,11,5],[0,5,1],[0,1,7],[0,7,10],[0,10,11],[1,5,9],[5,11,4],[11,10,2],[10,7,6],[7,1,8],[3,9,4],[3,4,2],[3,2,6],[3,6,8],[3,8,9],[4,9,5],[2,4,11],[6,2,10],[8,6,7],[9,8,1]].map(q=>q.map(i=>v[i]));
+  for(let s=0;s<sub;s++) f=f.flatMap(([a,b,c])=>{const m=(p,q)=>norm([p[0]+q[0],p[1]+q[1],p[2]+q[2]]),x=m(a,b),y=m(b,c),z=m(c,a);return[[a,x,z],[b,y,x],[c,z,y],[x,y,z]]});
+  const k=[rnd()*9,rnd()*9,rnd()*9],out=[];
+  const D=n=>{const r=1+bump*(sin(n[0]*4+k[0])*sin(n[1]*5+k[1])+.6*sin(n[2]*7+k[2])*sin(n[0]*6+k[1]));return n.map(x=>x*r)};
+  for(const tri of f){
+    const p=tri.map(D),u=p[1].map((x,i)=>x-p[0][i]),w=p[2].map((x,i)=>x-p[0][i]),fn=norm(cross(u,w));
+    tri.forEach((n,i)=>out.push(...p[i],...norm(n.map((x,j)=>lerp(x,fn[j],facet)))));
+  }
+  return out;
+}
+const rot=(v,r)=>{ let[x,y,z]=v,c,s,t;
+  if(r[0]){c=cos(r[0]);s=sin(r[0]);t=y*c-z*s;z=y*s+z*c;y=t}
+  if(r[1]){c=cos(r[1]);s=sin(r[1]);t=x*c+z*s;z=-x*s+z*c;x=t}
+  if(r[2]){c=cos(r[2]);s=sin(r[2]);t=x*c-y*s;y=x*s+y*c;x=t}
+  return[x,y,z]};
+class Geo{
+  constructor(){this.d=[]}
+  add(g,color,t=[0,0,0],{r=[0,0,0],s=[1,1,1],w=0,shade}={}){
+    const c=typeof color==='string'?hex(color):color; if(typeof s==='number') s=[s,s,s];
+    for(let i=0;i<g.length;i+=6){
+      const p=rot([g[i]*s[0],g[i+1]*s[1],g[i+2]*s[2]],r), n=norm(rot([g[i+3]/s[0],g[i+4]/s[1],g[i+5]/s[2]],r));
+      const P=[p[0]+t[0],p[1]+t[1],p[2]+t[2]], k=shade?shade(P):1;
+      this.d.push(...P,...n,c[0]*k,c[1]*k,c[2]*k,w);
+    }
+    return this;
+  }
+  mesh(inst){return new Mesh(this.d,inst)}
+}
+const attr=(l,n,stride,off,div)=>{gl.enableVertexAttribArray(l);gl.vertexAttribPointer(l,n,gl.FLOAT,false,stride,off);gl.vertexAttribDivisor(l,div)};
+class Mesh{
+  constructor(data,inst){
+    this.n=data.length/10; this.vao=gl.createVertexArray(); gl.bindVertexArray(this.vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER,gl.createBuffer()); gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(data),gl.STATIC_DRAW);
+    attr(0,3,40,0,0);attr(1,3,40,12,0);attr(2,3,40,24,0);attr(3,1,40,36,0);
+    this.ib=gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER,this.ib);
+    const I=new Float32Array(inst?inst.flat():[0,0,0,1,0,1,1,1]);
+    gl.bufferData(gl.ARRAY_BUFFER,I,gl.DYNAMIC_DRAW); this.count=I.length/8;
+    attr(4,4,32,0,1);attr(5,4,32,16,1); gl.bindVertexArray(null);
+  }
+  update(arr){gl.bindBuffer(gl.ARRAY_BUFFER,this.ib);gl.bufferSubData(gl.ARRAY_BUFFER,0,arr)}
+  draw(){if(!this.count)return;gl.bindVertexArray(this.vao);gl.drawArraysInstanced(gl.TRIANGLES,0,this.n,this.count)}
+}
+
+/* ================= 산책로와 지형 ================= */
+const pathR=a=>24+3.0*sin(3*a+.5)+1.8*sin(2*a+1.2), pondR=a=>10.6+1.3*sin(3*a+.9)+.8*sin(2*a);
+const NP=1440, PATH=[]; let total=0;
+for(let i=0;i<NP;i++){const a=i/NP*TAU,r=pathR(a);PATH.push([sin(a)*r,cos(a)*r])}
+const ARC=[0]; for(let i=0;i<NP;i++){const a=PATH[i],b=PATH[(i+1)%NP];total+=hypot(b[0]-a[0],b[1]-a[1]);ARC.push(total)}
+function pathAt(s){
+  s=((s%total)+total)%total; let lo=0,hi=NP; while(hi-lo>1){const m=(lo+hi)>>1;ARC[m]<=s?lo=m:hi=m}
+  const t=(s-ARC[lo])/(ARC[lo+1]-ARC[lo]),a=PATH[lo],b=PATH[(lo+1)%NP],c=PATH[(lo+2)%NP];
+  const h1=Math.atan2(b[0]-a[0],b[1]-a[1]); let dh=Math.atan2(c[0]-b[0],c[1]-b[1])-h1; dh=Math.atan2(sin(dh),cos(dh));
+  return{x:lerp(a[0],b[0],t),z:lerp(a[1],b[1],t),h:h1+dh*t};
+}
+function pathD(x,z){
+  const i0=Math.round(((Math.atan2(x,z)+TAU)%TAU)/TAU*NP); let m=1e9;
+  for(let k=-88;k<=88;k+=4){const p=PATH[(i0+k+NP*2)%NP],d=(p[0]-x)**2+(p[1]-z)**2;if(d<m){m=d;pathD.i=k}}
+  const c=pathD.i; for(let k=c-3;k<=c+3;k++){const p=PATH[(i0+k+NP*2)%NP];m=min(m,(p[0]-x)**2+(p[1]-z)**2)}
+  return Math.sqrt(m);
+}
+const pondD=(x,z)=>hypot(x,z)-pondR(Math.atan2(x,z));
+const WL=-.26;
+function ground(x,z){
+  const wd=pondD(x,z); if(wd<1) return -1.2*sstep(1,-2.5,wd);
+  const n=.5+.25*sin(x*.13+1)*cos(z*.11)+.25*sin(x*.07-z*.09), r=hypot(x,z);
+  return n*.9*sstep(2.2,8,pathD(x,z))*sstep(1,4,wd)+sstep(36,78,r)*9*(.45+.55*n);
+}
+// 셰이더용 거리 지도
+const MAPN=512, map=new Float32Array(MAPN*MAPN*2);
+for(let j=0;j<MAPN;j++)for(let i=0;i<MAPN;i++){
+  const x=((i+.5)/MAPN-.5)*170,z=((j+.5)/MAPN-.5)*170,k=(j*MAPN+i)*2,r=hypot(x,z);
+  map[k]=r>16&&r<34?pathD(x,z):9; map[k+1]=clamp(pondD(x,z),-9,9);
+}
+const tex=(min_,mag)=>{gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,min_);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,mag);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE)};
+const mapTex=gl.createTexture(); gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D,mapTex);
+gl.texImage2D(gl.TEXTURE_2D,0,gl.RG16F,MAPN,MAPN,0,gl.RG,gl.FLOAT,map); tex(gl.LINEAR,gl.LINEAR);
+const terrain=(()=>{
+  const N=190,sz=170,st=sz/N,d=[],V=[];
+  for(let j=0;j<=N;j++)for(let i=0;i<=N;i++){const x=i*st-sz/2,z=j*st-sz/2,e=.3;
+    V.push([x,ground(x,z),z,...norm([ground(x-e,z)-ground(x+e,z),2*e,ground(x,z-e)-ground(x,z+e)]),1,1,1,0]);}
+  for(let j=0;j<N;j++)for(let i=0;i<N;i++){const a=j*(N+1)+i;for(const k of[a,a+N+1,a+N+2,a,a+N+2,a+1])for(const v of V[k])d.push(v)}
+  return new Mesh(d);
+})();
+const water=new Geo().add(cyl(13.5,13.5,.001,48),[1,1,1],[0,WL,0]).mesh();
+
+/* ================= 공원 소품 ================= */
+const taken=[]; const free=(x,z,r)=>taken.every(t=>hypot(t[0]-x,t[1]-z)>t[2]+r);
+const inst=(x,z,s=1,yaw=rr(0,TAU),tint=[1,1,1],dy=0)=>[x,ground(x,z)+dy,z,s,yaw,...tint];
+const props=[], small=[];
+function tree(kind){
+  const g=new Geo(), birch=kind==='birch', bark=birch?'#e6e0d2':'#6f4b34', H=birch?3.1:2.3;
+  if(kind==='pine'){
+    g.add(cyl(.17,.10,1.5,9),'#5e4030');
+    for(let i=0;i<5;i++){const y=.95+i*.68,r=1.42-i*.25;
+      g.add(cyl(r,.05,1.25,13),i%2?'#2f6b4a':'#37784f',[0,y,0],{r:[0,i*.7,0],w:.012*(i+1),shade:p=>.62+.55*sstep(y,y+1.1,p[1])});}
+    return g;
+  }
+  g.add(cyl(birch?.13:.23,birch?.08:.13,H,10),bark);
+  if(!birch) for(let i=0;i<5;i++){const a=i/5*TAU;g.add(cyl(.10,.02,.42,6),bark,[cos(a)*.13,.16,sin(a)*.13],{r:[0,0,cos(a)>0?-1.9:1.9]})}
+  else for(let i=0;i<7;i++){const a=rr(0,TAU);g.add(rbox(.12,.035,.05,.01,1),'#4a4640',[cos(a)*.10,.4+i*.36,sin(a)*.10],{r:[0,-a+PI/2,0]})}
+  for(const s of[-1,1]) g.add(cyl(.08,.04,1.05,7),bark,[0,H*.74,0],{r:[.25*s,0,s*.75]});
+  const cols={oak:['#4f8f35','#5fa23c','#437f31'],cherry:['#f2a9bf','#f7c0cf','#ea94b0'],birch:['#9dbb45','#aec955','#8cad3d']}[kind];
+  const cl=birch?[[0,3.5,0,.85],[.55,3.0,.2,.62],[-.5,2.9,-.25,.66],[.1,4.2,.1,.6],[-.2,3.2,.55,.55]]
+    :[[0,3.2,0,1.22],[.98,2.85,.25,.86],[-.92,2.8,-.3,.92],[.2,2.75,.98,.84],[-.15,2.85,-1.0,.86],[.25,4.05,.1,.86],[-.55,3.75,.4,.68]];
+  cl.forEach(([x,y,z,r],i)=>g.add(ball(2,.09,.45),cols[i%3],[x,y,z],{s:[r,r*.86,r],w:.035,shade:p=>.62+.5*sstep(2.0,4.5,p[1])}));
+  return g;
+}
+// 정자와 선착장 자리 먼저 확보
+const polar=(a,r)=>[sin(a)*r,cos(a)*r];
+const [gx,gz]=polar(2.35,pondR(2.35)+4.2); taken.push([gx,gz,3.2]);
+const [dx,dz]=polar(5.2,pondR(5.2)); taken.push([dx,dz,2]);
+const [px,pz]=polar(.75,pondR(.75)+4.6); taken.push([px,pz,1.6]);
+// 벤치·가로등: 산책로를 따라 배치
+const benches=[],lamps=[];
+for(let s=5,i=0;s<total-4;s+=8.2,i++){
+  const p=pathAt(s),side=i%2?1:-1,off=i%3===1?2.15:1.85,nx=cos(p.h)*side,nz=-sin(p.h)*side,x=p.x+nx*off,z=p.z+nz*off;
+  if(i%3===1) benches.push(inst(x,z,1,Math.atan2(-nx,-nz))); else lamps.push(inst(x,z,1,Math.atan2(-nx,-nz)));
+  taken.push([x,z,1.4]);
+}
+const bench=new Geo();
+for(let i=0;i<4;i++) bench.add(rbox(1.5,.045,.095,.015,1),i%2?'#b97a45':'#ad6f3c',[0,.44,-.17+i*.115]);
+for(let i=0;i<3;i++) bench.add(rbox(1.5,.095,.04,.015,1),i%2?'#ad6f3c':'#b97a45',[0,.58+i*.125,-.245-i*.03],{r:[-.2,0,0]});
+for(const x of[-.6,.6]) bench.add(rbox(.055,.44,.055,.015,1),'#37413f',[x,.21,.16]).add(rbox(.055,.92,.055,.015,1),'#37413f',[x,.45,-.27],{r:[-.12,0,0]})
+  .add(rbox(.055,.045,.5,.015,1),'#37413f',[x,.40,-.02]).add(rbox(.06,.04,.42,.015,1),'#37413f',[x,.64,-.03]).add(rbox(.05,.24,.05,.015,1),'#37413f',[x,.53,.15]);
+props.push(bench.mesh(benches));
+const lamp=new Geo().add(cyl(.13,.10,.16,12),'#2f3b3a').add(cyl(.045,.035,2.35,10),'#2f3b3a',[0,.1,0]).add(cyl(.07,.07,.05,10),'#2f3b3a',[0,1.2,0])
+  .add(cyl(.09,.15,.06,8),'#2f3b3a',[0,2.42,0]).add(cyl(.10,.145,.28,8),'#ffe6a6',[0,2.48,0],{w:-1}).add(cyl(.20,.03,.17,8),'#2f3b3a',[0,2.75,0]).add(ball(1),'#e0b84a',[0,2.95,0],{s:.035});
+props.push(lamp.mesh(lamps));
+// 정자
+const gz_=new Geo().add(cyl(2.15,2.15,.2,8),'#cdbfa3').add(cyl(1.95,1.95,.08,8),'#b98a58',[0,.2,0]);
+for(let i=0;i<8;i++){const a=(i+.5)/8*TAU+.0,x=cos(a)*1.75,z=sin(a)*1.75; gz_.add(cyl(.07,.06,2.15,8),'#f0e8d6',[x,.25,z]);
+  if(i!==1){const b=(i+1)/8*TAU;for(const y of[.55,.85])gz_.add(rbox(.045,.05,1.3,.01,1),'#f0e8d6',[cos(b)*1.62,y,sin(b)*1.62],{r:[0,-b,0]})}}
+gz_.add(cyl(2.35,.35,1.05,8),'#c9573a',[0,2.38,0]).add(cyl(2.42,2.36,.09,8),'#f0e8d6',[0,2.31,0]).add(cyl(.38,.05,.45,8),'#b34a30',[0,3.42,0]).add(ball(1),'#f2c84b',[0,3.95,0],{s:.1});
+props.push(gz_.mesh([[gx,ground(gx,gz)-.05,gz,1,2.35+PI/8,1,1,1]]));
+// 선착장
+const dock=new Geo(); for(let i=0;i<11;i++) dock.add(rbox(1.3,.05,.25,.012,1),i%2?'#a97b50':'#9c6f47',[0,.12,-1+i*.28]);
+for(const x of[-.6,.6])for(const z of[-.7,.7,1.8]) dock.add(cyl(.06,.06,1.5,8),'#7a5636',[x,-1.05,z]);
+props.push(dock.mesh([[dx,0,dz,1,5.2+PI,1,1,1]]));
+// 피크닉
+const pic=new Geo(); for(let i=0;i<6;i++)for(let j=0;j<6;j++) pic.add(rbox(.3,.03,.3,.008,1),(i+j)%2?'#d9553f':'#f4ead5',[-.75+i*.3,.03,-.75+j*.3]);
+pic.add(rbox(.5,.26,.34,.05,2),'#b98348',[.3,.18,-.3]).add(rbox(.52,.05,.36,.02,2),'#d29c5c',[.3,.32,-.3]).add(ball(2),'#d8402f',[-.3,.11,.2],{s:.07}).add(ball(2),'#e8b23a',[-.14,.11,.28],{s:.07}).add(cyl(.05,.05,.24,10),'#4f9a86',[-.45,.05,-.3]).add(cyl(.05,.018,.08,10),'#4f9a86',[-.45,.29,-.3]);
+props.push(pic.mesh([inst(px,pz,1,.5,[1,1,1],.03)]));
+// 나무
+const forest={oak:[],cherry:[],birch:[],pine:[]};
+for(let n=0,k=0;n<150&&k<9000;k++){
+  const a=rr(0,TAU),r=n<95?rr(14,44):rr(40,74),[x,z]=polar(a,r),pd=r>14&&r<38?pathD(x,z):9;
+  if(pd<4.3||pondD(x,z)<2.6||!free(x,z,r<40?2.3:1.7)) continue;
+  const q=rnd(),kind=r>46?(q<.55?'pine':'oak'):(q<.30?'cherry':q<.70?'oak':q<.88?'birch':'pine'),v=rr(.86,1.12);
+  forest[kind].push(inst(x,z,rr(.85,1.3)*(r>46?1.25:1),undefined,[v*rr(.93,1.08),v,v*rr(.9,1.05)],-.05)); taken.push([x,z,1.6]); n++;
+}
+for(const k in forest) props.push(tree(k).mesh(forest[k]));
+// 덤불·바위
+const scatter=(n,ok,f)=>{const o=[];for(let k=0;o.length<n&&k<n*30;k++){const[x,z]=polar(rr(0,TAU),Math.sqrt(rnd())*46);if(ok(x,z))o.push(f(x,z))}return o};
+const land=(m,w=.8)=>(x,z)=>pondD(x,z)>w&&pathD(x,z)>m;
+const bush=new Geo(); [[0,.32,0,.5],[.4,.25,.1,.36],[-.38,.27,.08,.38],[.05,.27,.34,.34]].forEach(([x,y,z,r],i)=>bush.add(ball(2,.1,.4),['#4b8a3a','#5a9a42','#427c35','#66a548'][i],[x,y,z],{s:[r,r*.85,r],w:.012,shade:p=>.6+.6*sstep(0,.7,p[1])}));
+props.push(bush.mesh(scatter(70,(x,z)=>land(2.6)(x,z)&&free(x,z,.5),(x,z)=>inst(x,z,rr(.7,1.4)))));
+const rock=new Geo().add(ball(1,.13,1),'#a8a79c',[0,.1,0],{s:[.36,.25,.3],shade:p=>.7+p[1]}).add(ball(1,.13,1),'#98988e',[.32,.05,.1],{s:[.17,.13,.16]});
+const shore=[]; for(let i=0;i<46;i++){const a=rr(0,TAU);if(abs(a-5.2)<.16)continue;const[x,z]=polar(a,pondR(a)+rr(-.15,.45));shore.push(inst(x,z,rr(.4,1.15)))}
+props.push(rock.mesh([...shore,...scatter(26,land(2.2),(x,z)=>inst(x,z,rr(.5,1.1)))]));
+// 갈대·수련
+const reed=new Geo(); for(let i=0;i<9;i++){const a=rr(0,TAU),r=rr(0,.22),h=rr(.7,1.15);reed.add(cyl(.014,.004,h,4),'#7ea04a',[cos(a)*r,0,sin(a)*r],{r:[rr(-.16,.16),0,rr(-.16,.16)],w:.02});if(i<4)reed.add(cyl(.03,.03,.16,7),'#7a4a2a',[cos(a)*r,h*.86,sin(a)*r],{w:.02})}
+const reeds=[]; for(let i=0;i<34;i++){const a=(i%5)*1.27+rr(-.13,.13);if(abs(a-5.2)<.3)continue;const[x,z]=polar(a,pondR(a)-rr(.1,.7));reeds.push([x,WL-.25,z,rr(.9,1.4),rr(0,6),1,1,1])}
+props.push(reed.mesh(reeds));
+const lily=new Geo().add(cyl(.24,.25,.02,14),'#5b9c4a').add(cyl(.17,.18,.02,12),'#6cab52',[.42,0,.12]); for(let i=0;i<7;i++){const a=i/7*TAU;lily.add(ball(1),'#f7b8cd',[cos(a)*.06,.07,sin(a)*.06],{s:[.03,.065,.03],r:[sin(a)*.6,0,-cos(a)*.6]})} lily.add(ball(1),'#f2c84b',[0,.06,0],{s:.03});
+const pads=[]; for(let i=0;i<20;i++){const a=(i%4)*1.6+.5+rr(-.3,.3),[x,z]=polar(a,pondR(a)-rr(1.3,3.2));pads.push([x,WL+.005,z,rr(.8,1.3),rr(0,6),1,1,1])}
+props.push(lily.mesh(pads));
+// 꽃과 풀
+const patch=(x,z)=>sin(x*.55+2)*cos(z*.48)+.6*sin(x*.23-z*.31);
+[['#f4f1e6','#f2c84b'],['#e9594a','#f2c84b'],['#f6cf4a','#b5702a'],['#b58be0','#f7e39a']].forEach(([a,b],k)=>{
+  const g=new Geo().add(cyl(.008,.006,.24,4,false),'#5b8f3a',[0,0,0],{w:.01});
+  for(let i=0;i<6;i++){const t=i/6*TAU;g.add(ball(0),a,[cos(t)*.036,.245,sin(t)*.036],{s:[.030,.011,.030],w:.01})} g.add(ball(0),b,[0,.255,0],{s:.02,w:.01});
+  small.push(g.mesh(scatter(520,(x,z)=>land(1.65)(x,z)&&patch(x+k*7,z-k*5)>.55,(x,z)=>inst(x,z,rr(.8,1.5)))));
+});
+const tuft=new Geo(); for(let i=0;i<6;i++){const a=rr(0,TAU),c=cos(a),s=sin(a),r=rr(0,.09),h=rr(.13,.26),l=rr(-.07,.07),b=.012;
+  const P=[[c*r-s*b,0,s*r+c*b],[c*r+s*b,0,s*r-c*b],[c*(r+l),h,s*(r+l)]]; P.forEach((p,j)=>tuft.d.push(...p,0,1,0,1,1,1,j===2?.03:.0001))}
+const lawn=[]; for(let k=0;lawn.length<21000&&k<90000;k++){const[x,z]=polar(rr(0,TAU),Math.sqrt(rr(.045,1))*43),pd=pathD(x,z);if(pd<1.52||pondD(x,z)<.75||(pd>7&&rnd()<.62))continue;const v=rr(.9,1.12);lawn.push(inst(x,z,rr(.6,1.25)*(pd<2?.8:1),undefined,[v,v,v]))}
+const grassMesh=tuft.mesh(lawn);
+
+/* ================= 루미 ================= */
+const K={hair:'#2f7f78',hairL:'#3d968d',skin:'#f0bd95',blush:'#ea9478',eye:'#33245c',white:'#ffffff',brow:'#24605a',mouth:'#8c4236',jacket:'#e8792e',jacketD:'#c9601f',cream:'#f4ead5',pants:'#3f4f78',pantsD:'#34426a',boot:'#6a4631',sole:'#efe3c8',gog:'#f2c84b',lens:'#8fd3e8',metal:'#d9b356',scarf:'#f2c84b',scarfD:'#dcae35',bag:'#7b5238',bagD:'#5f3e2b',roll:'#5b9a8b'};
+const L={};
+L.pelvis=new Geo().add(rbox(.33,.19,.235,.07,4),K.pants,[0,.03,0]).add(rbox(.345,.045,.25,.02,3),K.bagD,[0,.105,0]).add(rbox(.07,.055,.02,.01,2),K.metal,[0,.105,.127]);
+L.torso=new Geo().add(rbox(.37,.36,.255,.085,4),K.jacket,[0,.20,0]).add(rbox(.385,.07,.27,.03,3),K.jacketD,[0,.055,0])
+  .add(rbox(.13,.30,.03,.015,3),K.cream,[0,.22,.118]).add(rbox(.014,.29,.012,.005,1),K.metal,[.069,.215,.133]).add(rbox(.014,.29,.012,.005,1),K.metal,[-.069,.215,.133])
+  .add(rbox(.075,.065,.02,.01,2),K.jacketD,[.128,.135,.123]).add(rbox(.075,.065,.02,.01,2),K.jacketD,[-.128,.135,.123])
+  .add(rbox(.035,.27,.02,.01,2),K.bag,[.125,.25,.125]).add(rbox(.035,.27,.02,.01,2),K.bag,[-.125,.25,.125]).add(rbox(.045,.03,.03,.008,2),K.metal,[.125,.23,.13]).add(rbox(.045,.03,.03,.008,2),K.metal,[-.125,.23,.13])
+  .add(rbox(.33,.10,.29,.05,4),K.scarf,[0,.392,.004]).add(rbox(.29,.075,.26,.037,4),K.scarfD,[0,.442,.002]).add(rbox(.10,.085,.07,.032,3),K.scarfD,[.085,.375,.142]);
+L.bag=new Geo().add(rbox(.31,.33,.17,.06,4),K.bag,[0,0,-.08]).add(rbox(.32,.15,.18,.06,4),K.bagD,[0,.105,-.083]).add(rbox(.20,.12,.06,.028,3),K.bagD,[0,-.075,-.17])
+  .add(rbox(.045,.065,.02,.008,2),K.metal,[0,.02,-.176]).add(cyl(.062,.062,.36,14),K.roll,[-.18,.225,-.08],{r:[0,0,-PI/2]}).add(cyl(.066,.066,.03,14),K.cream,[-.10,.225,-.08],{r:[0,0,-PI/2]}).add(cyl(.066,.066,.03,14),K.cream,[.07,.225,-.08],{r:[0,0,-PI/2]});
+L.head=new Geo().add(rbox(.47,.42,.42,.15,6),K.skin,[0,.215,0]);
+for(const s of[-1,1]) L.head.add(ball(2),K.skin,[s*.236,.175,-.005],{s:[.03,.05,.04]}).add(ball(2),K.blush,[s*.150,.112,.196],{s:[.036,.020,.014],r:[0,s*.25,0]}).add(rbox(.075,.018,.02,.008,2),K.brow,[s*.108,.262,.208],{r:[0,s*.18,-s*.12]});
+L.head.add(ball(2),'#e5a67d',[0,.135,.212],{s:[.018,.014,.014]});
+for(let i=-3;i<=3;i++) L.head.add(ball(1),K.mouth,[i*.0095,.078+i*i*.0014,.2095],{s:[.0075,.0065,.006]});
+L.head.add(rbox(.51,.25,.46,.125,5),K.hair,[0,.345,-.018]).add(rbox(.50,.34,.20,.09,5),K.hair,[0,.225,-.145]);
+[[-.165,.285,.12,.24],[-.055,.30,.13,-.16],[.06,.295,.12,.2],[.165,.28,.115,-.22]].forEach(([x,y,w,r],i)=>L.head.add(rbox(w,.095,.07,.032,3),i%2?K.hairL:K.hair,[x,y+.02,.195],{r:[0,x*1.2,r]}));
+for(const s of[-1,1]) L.head.add(rbox(.055,.20,.12,.026,3),K.hairL,[s*.238,.235,.085],{r:[0,0,s*.05]}).add(rbox(.12,.10,.10,.04,3),K.hair,[s*.14,.075,-.19],{r:[.3,0,s*.25]});
+L.head.add(rbox(.53,.45,.485,.14,5),K.bagD,[0,.388,-.018],{r:[-.05,0,0],s:[1,.11,1]});
+for(const s of[-1,1]) L.head.add(cyl(.078,.072,.06,20),K.gog,[s*.09,.395,.205],{r:[PI/2-.12,0,0]}).add(cyl(.057,.055,.012,20),K.lens,[s*.09,.402,.263],{r:[PI/2-.12,0,0]}).add(ball(1),'#ffffff',[s*.09-.02,.425,.273],{s:[.013,.009,.005]});
+L.head.add(rbox(.05,.03,.03,.01,2),K.metal,[0,.397,.235]);
+L.tuft=new Geo().add(rbox(.07,.16,.06,.028,3),K.hairL,[0,.06,0],{r:[-.25,0,.2]}).add(rbox(.055,.12,.05,.024,3),K.hair,[-.045,.04,-.02],{r:[-.3,0,.75]});
+L.eyes=new Geo(); for(const s of[-1,1]) L.eyes.add(ball(3),K.eye,[s*.105,0,.200],{s:[.034,.050,.016],r:[0,s*.16,0]}).add(ball(2),K.white,[s*.105+.012,.019,.215],{s:[.0125,.015,.005]}).add(ball(1),'#b9a4ee',[s*.105-.010,-.022,.2135],{s:[.009,.010,.004]});
+L.armU=new Geo().add(rbox(.135,.235,.145,.062,4),K.jacket,[0,-.075,0]);
+L.armF=new Geo().add(rbox(.125,.17,.135,.055,4),K.jacket,[0,-.055,0]).add(rbox(.135,.045,.145,.02,3),K.cream,[0,-.135,0]).add(ball(3),K.skin,[0,-.185,.005],{s:[.052,.056,.056]}).add(ball(2),K.skin,[0,-.172,.055],{s:[.02,.03,.022]});
+L.thigh=new Geo().add(rbox(.150,.33,.162,.045,4),K.pants,[0,-.11,0]);
+L.shin=new Geo().add(rbox(.146,.27,.156,.045,4),K.pants,[0,-.085,0]).add(rbox(.158,.05,.168,.022,3),K.pantsD,[0,-.165,0]);
+L.foot=new Geo().add(rbox(.15,.13,.165,.05,4),K.boot,[0,.02,-.01]).add(rbox(.155,.085,.25,.04,4),K.boot,[0,-.018,.035]).add(rbox(.165,.03,.265,.013,3),K.sole,[0,-.055,.035]).add(rbox(.08,.012,.03,.005,1),K.sole,[0,.03,.09]).add(rbox(.08,.012,.03,.005,1),K.sole,[0,.012,.115]);
+L.tail=new Geo().add(rbox(.085,.15,.028,.013,3),K.scarf,[0,-.065,0]);
+L.tail2=new Geo().add(rbox(.085,.13,.026,.012,3),K.scarf,[0,-.055,0]).add(rbox(.087,.025,.028,.01,2),K.cream,[0,-.095,0]);
+for(const k in L) L[k]=L[k].mesh();
+const HIP=.545, L1=.255, L2=.245, REACH=.19, STANCE=.6, STRIDE=2*REACH/STANCE;
+const char={x:0,z:0,h:0,parts:[]};
+function foot(p){                                  // 발 궤적: 딛는 동안은 땅에 고정
+  p=((p%1)+1)%1;
+  if(p<STANCE){const u=p/STANCE,h=clamp((u-.65)/.35,0,1);return{z:REACH*(1-2*u),y:.07+.05*h*h,r:.55*h*h-.32*(1-sstep(0,.2,u))}}
+  const u=(p-STANCE)/(1-STANCE),e=u*u*(3-2*u);
+  return{z:lerp(-REACH,REACH,e),y:.07+.05*(1-u)*(1-u)+.075*sin(PI*u),r:lerp(.55,-.32,sstep(.1,.95,u))};
+}
+function pose(phase,t,gait){
+  const w=phase*TAU,P=[]; const root=mul(T(char.x,ground(char.x,char.z),char.z),RY(char.h));
+  const bob=-.012+.014*cos(2*w-1.9)*gait, sway=.014*sin(w)*gait;
+  const pel=chain(root,T(sway,HIP+bob,0),RY(-.10*cos(w)*gait),RZ(.035*sin(w)*gait));
+  P.push([L.pelvis,pel]);
+  for(const s of[-1,1]){
+    const f=foot(phase+(s>0?0:.5)), fz=f.z*gait, fy=lerp(.07,f.y,gait), fr=f.r*gait;
+    const hx=s*.087, H=[sway+hx,HIP+bob,0], dy=fy-H[1];
+    const d=min(hypot(fz,dy),L1+L2-.002), a=Math.atan2(fz,-dy), k=Math.acos(clamp((L1*L1+d*d-L2*L2)/(2*L1*d),-1,1));
+    const t1=a+k, kz=sin(t1)*L1, ky=-cos(t1)*L1, ez=sin(a)*d, ey=-cos(a)*d, t2=Math.atan2(ez-kz,-(ey-ky));
+    P.push([L.thigh,chain(root,T(H[0],H[1],0),RX(-t1))]);
+    P.push([L.shin,chain(root,T(H[0],H[1]+ky,kz),RX(-t2))]);
+    P.push([L.foot,chain(root,T(H[0],H[1]+ey,ez),RY(s*.09),RX(fr))]);
+  }
+  const breathe=1+.008*sin(t*2.1);
+  const tor=chain(pel,T(0,.10,0),RY(.20*cos(w)*gait),RX(.045*gait),RZ(-.05*sin(w)*gait),S(1,breathe,1));
+  P.push([L.torso,tor]);
+  P.push([L.bag,chain(tor,T(0,.21+.007*cos(2*w-.6)*gait,-.125),RX(.03*cos(2*w-.6)*gait),RZ(.03*sin(w-.5)*gait))]);
+  for(const s of[-1,1]){
+    const sw=-cos(w)*s*gait, el=-.38*gait-.12-.26*max(0,sw)*gait;
+    const sh=chain(tor,T(s*.212,.315,0),RZ(s*(.13+.03*cos(2*w)*gait)),RX(-.52*sw+.04));
+    P.push([L.armU,sh]); P.push([L.armF,chain(sh,T(0,-.165,0),RX(el))]);
+  }
+  const look=.24*sin(t*.42)*sstep(.1,.7,sin(t*.23)*.5+.5);
+  const head=chain(tor,T(0,.425,0),RY(-.10*cos(w)*gait+look),RX(-.045*gait+.02*cos(2*w-1)*gait),RZ(.03*sin(w)*gait+look*.12));
+  P.push([L.head,head]);
+  P.push([L.tuft,chain(head,T(.01,.455,-.03),RX(-.10*cos(2*w-2)*gait-.08*sin(t*2)),RZ(.08*sin(w-.8)*gait))]);
+  const b=t%3.7, blink=b<.16?abs(b/.08-1):1;
+  P.push([L.eyes,chain(head,T(0,.180,0),S(1,max(.09,blink),1))]);
+  const fl=.10*sin(2*w-1)*gait+.05*sin(t*3.1), tl=chain(tor,T(.088,.355,.158),RX(-.10-fl),RZ(.06+.10*sin(w-.6)*gait));
+  P.push([L.tail,tl]); P.push([L.tail2,chain(tl,T(0,-.13,0),RX(.06-fl*1.3),RZ(.08*sin(w-1.3)*gait))]);
+  char.parts=P;
+}
+
+/* ================= 오리·나비·꽃잎 ================= */
+const duck=new Geo().add(ball(3),'#f4efe2',[0,.07,0],{s:[.13,.105,.20]}).add(ball(2),'#f4efe2',[0,.14,-.17],{s:[.07,.05,.08],r:[.6,0,0]}).add(ball(3),'#3a7d5b',[0,.27,.15],{s:[.075,.078,.08]}).add(cyl(.045,.05,.14,10),'#f4efe2',[0,.13,.13]).add(rbox(.06,.022,.09,.01,2),'#eda531',[0,.255,.24]);
+for(const s of[-1,1]) duck.add(ball(2),'#b9a184',[s*.115,.095,-.02],{s:[.035,.07,.13]}).add(ball(1),'#1d1d22',[s*.06,.29,.195],{s:.013});
+const duckMesh=duck.mesh();
+const DUCKS=[[4.6,.10,0],[4.9,.10,-.17],[5.3,.10,-.30],[2.6,-.13,2]];
+const wing=new Geo().add(ball(1),'#f7a63a',[.055,0,.025],{s:[.055,.004,.045]}).add(ball(1),'#f6d06a',[.04,0,-.035],{s:[.04,.004,.032]}).mesh();
+const PET=170, petA=new Float32Array(PET*8), petB=[...Array(PET)].map(()=>[rnd()*18,rnd()*6,rnd()*18,rr(.6,1.2),rnd()*TAU,rr(1,3)]);
+const petal=new Geo().add(ball(0),'#fac3d2',[0,0,0],{s:[.030,.004,.021],r:[.7,0,.4]}).mesh(petB.map(()=>[0,0,0,1,0,1,1,1]));
+function drift(t){
+  petB.forEach((b,i)=>{
+    const m=(v,c)=>((v-c)%18+27)%18-9+c, x=m(b[0]+t*.42+.4*sin(t*.9+b[4]),char.x), z=m(b[2]+t*.22+.4*cos(t*.7+b[4]),char.z);
+    const y=((b[1]-t*.36*b[3])%6+6)%6; petA.set([x,ground(x,z)+y,z,min(1,y*3,(6-y)*2),b[4]+t*b[5],1,1,1],i*8);
+  });
+  petal.update(petA);
+}
+
+/* ================= 그림자·반사 버퍼 ================= */
+const SR=2048, sTex=gl.createTexture(); gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D,sTex);
+gl.texImage2D(gl.TEXTURE_2D,0,gl.DEPTH_COMPONENT24,SR,SR,0,gl.DEPTH_COMPONENT,gl.UNSIGNED_INT,null); tex(gl.LINEAR,gl.LINEAR);
+gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_COMPARE_MODE,gl.COMPARE_REF_TO_TEXTURE);
+const sFB=gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER,sFB);
+gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.DEPTH_ATTACHMENT,gl.TEXTURE_2D,sTex,0); gl.drawBuffers([gl.NONE]);
+const RW=960,RH=540,rTex=gl.createTexture(); gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D,rTex);
+gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA8,RW,RH,0,gl.RGBA,gl.UNSIGNED_BYTE,null); tex(gl.LINEAR,gl.LINEAR);
+const rFB=gl.createFramebuffer(),rDB=gl.createRenderbuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER,rFB);
+gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,rTex,0);
+gl.bindRenderbuffer(gl.RENDERBUFFER,rDB); gl.renderbufferStorage(gl.RENDERBUFFER,gl.DEPTH_COMPONENT24,RW,RH); gl.framebufferRenderbuffer(gl.FRAMEBUFFER,gl.DEPTH_ATTACHMENT,gl.RENDERBUFFER,rDB);
+
+/* ================= 시간대 ================= */
+const TIMES={
+  day:{name:'한낮',sun:[.55,.80,.42],sunC:[3.5,3.2,2.7],amb:[.80,.93,1.10],top:[.07,.27,.82],hor:[.50,.78,1.08],glow:0},
+  morning:{name:'아침',sun:[-.70,.46,.50],sunC:[3.5,2.75,1.9],amb:[.76,.80,.94],top:[.25,.47,.80],hor:[1.0,.88,.74],glow:0},
+  sunset:{name:'노을',sun:[.78,.27,-.45],sunC:[4.0,1.9,.85],amb:[.62,.55,.76],top:[.17,.20,.50],hor:[1.15,.56,.33],glow:1}};
+let mood=JSON.parse(JSON.stringify(TIMES.day)), moodGoal=TIMES.day;
+
+/* ================= 카메라와 조작 ================= */
+const DEF={yaw:32,pitch:12,dist:4.3,height:.86,fov:36,orbitSpeed:18,walk:1};
+const goal={...DEF}, cam={...DEF}; let camH=0;
+let orbiting=true, playing=true, time=0, travel=8, phase=0, gait=1;
+const SPEC=[['yaw','각도',-180,180,1,'°'],['pitch','고도',-4,80,1,'°'],['dist','거리',1.4,16,.1,'m'],['height','시선높이',.2,2.2,.01,'m'],['fov','화각',15,75,1,'°'],['orbitSpeed','오르빗 속도',-60,60,1,'°/s'],['walk','걷기 속도',0,1.8,.1,'x']];
+const wrapDeg=a=>((a+180)%360+360)%360-180, inputs={};
+for(const[k,n,a,b,st,u]of SPEC){
+  const l=document.createElement('label'); l.innerHTML=`${n}<input type="range" min="${a}" max="${b}" step="${st}"><output></output>`;
+  const i=l.querySelector('input'); i.oninput=()=>{ if(k==='yaw'){setYaw(+i.value);setOrbit(false)} else goal[k]=+i.value };
+  inputs[k]={i,o:l.querySelector('output'),u,st}; $('sliders').append(l);
+}
+function sync(){for(const k in inputs){const q=inputs[k],v=k==='yaw'?wrapDeg(goal.yaw):goal[k];q.i.value=v;q.o.textContent=(q.st<.1?v.toFixed(2):q.st<1?v.toFixed(1):Math.round(v))+q.u}}
+const setYaw=d=>goal.yaw+=wrapDeg(d-goal.yaw);
+const setOrbit=v=>{orbiting=v;$('orbit').classList.toggle('on',v)}, setPlay=v=>{playing=v;$('play').textContent=v?'일시정지':'재생'};
+$('orbit').onclick=()=>setOrbit(!orbiting); $('play').onclick=()=>setPlay(!playing);
+const VIEWS={정면:{yaw:0,pitch:5,dist:3.8,height:.82},측면:{yaw:90,pitch:5,dist:4,height:.8},후면:{yaw:180,pitch:14,dist:4.6,height:.95},얼굴:{yaw:18,pitch:3,dist:1.9,height:1.16},로우앵글:{yaw:28,pitch:-3,dist:3.1,height:.72},부감:{yaw:40,pitch:52,dist:9,height:.6},초기화:null};
+for(const n in VIEWS){const b=document.createElement('button');b.textContent=n;$('views').append(b);b.onclick=()=>{const v=VIEWS[n]||DEF,{yaw,...rest}=v;Object.assign(goal,rest);setYaw(yaw);setOrbit(!VIEWS[n])}}
+function setTime(k){moodGoal=TIMES[k];for(const b of $('times').children)b.classList.toggle('on',b.dataset.k===k)}
+for(const k in TIMES){const b=document.createElement('button');b.textContent=TIMES[k].name;b.dataset.k=k;b.onclick=()=>setTime(k);$('times').append(b)} setTime('day');
+function setRes(h){cv.height=h;cv.width=h*16/9;$('res').value=h} $('res').onchange=e=>{autoRes=false;setRes(+e.target.value)};
+let autoRes=true;
+const ptr=new Map(); let pinch=0;
+cv.onpointerdown=e=>{ptr.set(e.pointerId,[e.clientX,e.clientY]);cv.setPointerCapture(e.pointerId);pinch=0};
+cv.onpointerup=cv.onpointercancel=e=>{ptr.delete(e.pointerId);pinch=0};
+cv.onpointermove=e=>{
+  const q=ptr.get(e.pointerId); if(!q) return; const mx=e.clientX-q[0],my=e.clientY-q[1]; ptr.set(e.pointerId,[e.clientX,e.clientY]);
+  if(ptr.size===2){const[a,b]=[...ptr.values()],d=hypot(a[0]-b[0],a[1]-b[1]);if(pinch)goal.dist=clamp(goal.dist*pinch/d,1.4,16);pinch=d;return}
+  if(e.shiftKey) goal.height=clamp(goal.height+my*.004,.2,2.2);
+  else{goal.yaw-=mx*.32;goal.pitch=clamp(goal.pitch+my*.22,-4,80)}
+};
+cv.addEventListener('wheel',e=>{e.preventDefault();goal.dist=clamp(goal.dist*Math.exp(e.deltaY*.001),1.4,16)},{passive:false});
+addEventListener('keydown',e=>{
+  if(e.target.tagName==='SELECT') return;
+  if(e.code==='Space'){e.preventDefault();if(!e.repeat)setPlay(!playing)} else if(e.code==='KeyO') setOrbit(!orbiting); else if(e.code==='KeyH') document.body.classList.toggle('clean');
+});
+addEventListener('keyup',e=>{if(e.code==='Space')e.preventDefault()});
+
+/* ================= 녹화 ================= */
+let recorder=null, recLeft=0;
+function record(loop){
+  if(recorder){recorder.stop();return}
+  const type=['video/mp4;codecs=avc1.640028','video/mp4','video/webm;codecs=vp9','video/webm'].find(t=>window.MediaRecorder&&MediaRecorder.isTypeSupported(t));
+  if(!type){$('recLoop').textContent='녹화 미지원 브라우저';return}
+  const chunks=[], stream=cv.captureStream(60); recorder=new MediaRecorder(stream,{mimeType:type,videoBitsPerSecond:16e6});
+  recorder.ondataavailable=e=>chunks.push(e.data);
+  recorder.onstop=()=>{
+    const a=document.createElement('a'); a.href=URL.createObjectURL(new Blob(chunks,{type}));
+    a.download='lumi_park_walk.'+(type.includes('mp4')?'mp4':'webm'); a.click(); setTimeout(()=>URL.revokeObjectURL(a.href),9000);
+    stream.getTracks().forEach(t=>t.stop()); recorder=null; $('res').disabled=false;
+    $('recLoop').textContent='한 바퀴 녹화';$('recFree').textContent='자유 녹화';$('recLoop').classList.remove('on');$('recFree').classList.remove('on');
+  };
+  recLeft=Infinity; setPlay(true);
+  if(loop){setOrbit(true);if(abs(goal.orbitSpeed)<4)goal.orbitSpeed=DEF.orbitSpeed;recLeft=360/abs(goal.orbitSpeed)}
+  $('res').disabled=true; recorder.start(); const b=$(loop?'recLoop':'recFree'); b.classList.add('on'); b.textContent='녹화 중지';
+}
+$('recLoop').onclick=()=>record(true); $('recFree').onclick=()=>record(false);
+
+/* ================= 렌더링 ================= */
+function drawScene(p,pass){                       // pass: shadow | reflect | main
+  const main=pass==='main';
+  p.set({uM:ID,uMode:1,uFade:0,uRim:0}); if(pass!=='shadow') terrain.draw();
+  p.set({uMode:0,uFade:main?1:0}); for(const m of props) m.draw();
+  if(main){ for(const m of small) m.draw(); p.set({uMode:2}); grassMesh.draw(); p.set({uMode:0}); }
+  p.set({uFade:0}); if(pass!=='shadow') petal.draw();
+  DUCKS.forEach(([r,v,o])=>{const a=time*v+o;p.set({uM:chain(T(sin(a)*r,WL-.02+.012*sin(time*2+o*9),cos(a)*r),RY(a+(v>0?PI/2:-PI/2)),RZ(.04*sin(time*1.7+o)))});duckMesh.draw()});
+  for(let i=0;i<4;i++){const t=time*.5+i*1.7,x=char.x+sin(t*1.1+i)*2.4+cos(char.h)*(i%2?1.8:-1.8),z=char.z+cos(t*.8+i*2)*2.4,y=ground(x,z)+.8+.3*sin(t*2.3+i),f=.2+1.0*abs(sin(time*11+i));
+    const b=chain(T(x,y,z),RY(t*1.5+i)); for(const s of[1,-1]){p.set({uM:chain(b,RZ(s*f),S(s,1,1))});wing.draw()}}
+  p.set({uRim:1}); for(const[m,M]of char.parts){p.set({uM:M});m.draw()}
+}
+function render(){
+  const yaw=camH+cam.yaw*PI/180,pit=cam.pitch*PI/180,gy=ground(char.x,char.z),tgt=[char.x,gy+cam.height,char.z];
+  const eye=[tgt[0]+sin(yaw)*cos(pit)*cam.dist,tgt[1]+sin(pit)*cam.dist,tgt[2]+cos(yaw)*cos(pit)*cam.dist];
+  eye[1]=max(eye[1],max(ground(eye[0],eye[2]),WL)+.22);
+  const sun=norm(mood.sun),W=cv.width,H=cv.height;
+  // 그림자 지도
+  const c=[char.x,0,char.z],sm=mul(ortho(32,1,130),lookAt([c[0]+sun[0]*65,sun[1]*65,c[2]+sun[2]*65],c));
+  for(const i of[12,13]){const v=sm[i]*SR/2;sm[i]+=(Math.round(v)-v)*2/SR}
+  gl.enable(gl.DEPTH_TEST);
+  gl.bindFramebuffer(gl.FRAMEBUFFER,sFB); gl.viewport(0,0,SR,SR); gl.clear(gl.DEPTH_BUFFER_BIT);
+  gl.enable(gl.POLYGON_OFFSET_FILL); gl.polygonOffset(1.5,2);
+  drawScene(pDepth.use().set({uVP:sm,uT:time}),'shadow'); gl.disable(gl.POLYGON_OFFSET_FILL);
+  // 본 화면
+  const V=lookAt(eye,tgt),f=cam.fov*PI/180,VP=mul(persp(f,16/9,.08,260),V),k=Math.tan(f/2),[X,Y,Z]=V.basis;
+  const env={uSun:sun,uSunC:mood.sunC,uAmb:mood.amb,uTop:mood.top,uHor:mood.hor,uGlow:mood.glow,uT:time,uEye:eye,uTgt:tgt,uSM:sm,uShadow:0,uMap:1,uRefl:2};
+  const pass=(fb,w,h,vp,flip)=>{
+    gl.bindFramebuffer(gl.FRAMEBUFFER,fb); gl.viewport(0,0,w,h); gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+    gl.disable(gl.DEPTH_TEST); pSky.use().set({...env,uRes:[w,h],uX:X.map(v=>v*k*16/9),uY:Y.map(v=>v*k),uZ:Z,uFlip:flip}); gl.bindVertexArray(null); gl.drawArrays(gl.TRIANGLES,0,3);
+    gl.enable(gl.DEPTH_TEST); drawScene(pMain.use().set({...env,uRes:[w,h],uVP:vp,uClip:flip?WL-.01:-99}),flip?'reflect':'main');
+  };
+  if(hypot(eye[0],eye[2])<60) pass(rFB,RW,RH,chain(VP,T(0,2*WL,0),S(1,-1,1)),1);
+  pass(null,W,H,VP,0);
+  pWater.use().set({...env,uRes:[W,H],uVP:VP,uM:ID}); water.draw();
+}
+function step(dt){
+  const e=1-Math.exp(-dt*7); if(orbiting&&playing&&!ptr.size) goal.yaw+=goal.orbitSpeed*dt;
+  for(const k in cam) cam[k]=k==='yaw'&&orbiting&&!ptr.size?lerp(cam.yaw,goal.yaw,1-Math.exp(-dt*9)):lerp(cam[k],goal[k],e);
+  const m=1-Math.exp(-dt*3); for(const k of['sun','sunC','amb','top','hor']) mood[k]=mood[k].map((v,i)=>lerp(v,moodGoal[k][i],m)); mood.glow=lerp(mood.glow,moodGoal.glow,m);
+  if(playing){
+    time+=dt; gait=lerp(gait,goal.walk>.05?1:0,1-Math.exp(-dt*5));
+    const d=dt*goal.walk*.78; travel+=d; phase+=d/STRIDE;
+    if(recorder){recLeft-=dt;if(recLeft<=0&&recorder.state==='recording')recorder.stop()}
+  }
+  const p=pathAt(travel); Object.assign(char,p); const dh=char.h-camH; camH+=Math.atan2(sin(dh),cos(dh))*(1-Math.exp(-dt*2.5));
+  pose(phase,time,gait); drift(time);
+}
+camH=pathAt(travel).h;
+let last=null,slow=0,frames=0;
+function frame(now){
+  const raw=last===null?16:now-last; last=now; frames++;
+  if(frames>30&&autoRes&&!recorder&&cv.height>720&&!document.hidden){slow=raw>30&&raw<250?slow+1:max(0,slow-1);if(slow>45)setRes(720)}
+  step(min(.05,raw/1000)); render(); sync(); requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
